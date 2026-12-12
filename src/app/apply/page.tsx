@@ -102,6 +102,7 @@ export default async function ApplyPage() {
         defaults={defaults}
         payment={payment}
         paymentNote={feeChanged ? t("pay.newFee", { old: formatRupees(paidBefore!), amount: formatRupees(s.feeAmount) }) : undefined}
+        draftKey={user.id}
       />
     </div>
   );

@@ -3,6 +3,7 @@ import { Anek_Malayalam, Mulish } from "next/font/google";
 import "./globals.css";
 import { SiteFooter, SiteHeader } from "@/components/site-header";
 import { LangProvider } from "@/components/lang";
+import { ErrorReporter } from "@/components/error-reporter";
 import { getT } from "@/lib/i18n-server";
 
 // Mulish = the "Muli" used on the society's website (Latin text).
@@ -38,6 +39,7 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang={lang} className={`${mulish.variable} ${anek.variable} h-full antialiased`}>
       <body className="flex min-h-full flex-col">
+        <ErrorReporter />
         <LangProvider lang={lang}>
           <SiteHeader />
           <main className="flex-1">{children}</main>

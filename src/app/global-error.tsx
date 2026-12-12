@@ -1,9 +1,15 @@
 "use client"; // Error boundaries must be Client Components
 
+import { useEffect } from "react";
+import { reportClientError } from "@/lib/report-error";
+
 // Last-resort page when even the root layout fails. It replaces the whole document,
 // so it carries its own minimal styles and shows both languages.
 export default function GlobalError({ error, retry }: { error: unknown; retry: () => void }) {
-  console.error(error);
+  useEffect(() => {
+    console.error(error);
+    reportClientError("global-boundary", error);
+  }, [error]);
   return (
     <html lang="ml">
       <body style={{ margin: 0, fontFamily: "system-ui, sans-serif", background: "#f7f9fc", color: "#0e314c" }}>

@@ -1,3 +1,4 @@
+import { ClearApplyDraft } from "@/components/clear-apply-draft";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { redirect } from "next/navigation";
@@ -58,6 +59,7 @@ export default async function DashboardPage({ searchParams }: { searchParams: Pr
       <h1 className="text-2xl font-bold sm:text-3xl">{t("dash.hello", { name: user.name })}</h1>
 
       {saved && <p className="alert alert-ok mt-4">{t("dash.saved")}</p>}
+      {saved && <ClearApplyDraft draftKey={user.id} />}
 
       <LatestUpdates seenAt={user.updatesSeenAt} t={t} lang={lang} />
 

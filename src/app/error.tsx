@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import Link from "next/link";
 import { useT } from "@/components/lang";
+import { reportClientError } from "@/lib/report-error";
 
 // After a new deployment, a page that was already open can call a Server Action
 // that no longer exists ("Failed to find Server Action"). A full reload loads the
@@ -27,6 +28,7 @@ export default function Error({ error, retry }: { error: unknown; retry: () => v
 
   useEffect(() => {
     console.error(error);
+    reportClientError("boundary", error);
     reloadOnceAutomatically();
   }, [error]);
 

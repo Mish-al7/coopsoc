@@ -9,6 +9,8 @@ import { allErrors, applicationSchema, FILE_SLOTS, formText, IFSC_RE, MAX_EXTRA,
 import { ExtraPhotos, ImagePicker } from "./image-picker";
 import { useT } from "./lang";
 import { PaymentBox, type PaymentInfo } from "./payment-box";
+import { clearDraft, loadDraft, saveDraftExtras, saveDraftPhoto, saveDraftText } from "@/lib/form-draft";
+import { reportClientError } from "@/lib/report-error";
 
 export type ApplicationDefaults = {
   isEdit: boolean;
@@ -127,25 +129,124 @@ function AadhaarInput({ name, defaultValue, invalid }: { name: string; defaultVa
   );
 }
 
-export function ApplicationForm({
-  defaults,
-  payment,
-  paymentNote,
-}: {
+type FormProps = {
   defaults: ApplicationDefaults;
   /** Fee + how to pay; null when the society has no fee set. */
   payment: PaymentInfo | null;
   paymentNote?: string;
-}) {
+  /** Per-user key for the in-tab draft (see lib/form-draft). */
+  draftKey: string;
+};
+
+type Restored = { values: Record<string, string>; sameAddress: boolean; files: Partial<Record<FileSlot | "payment", File>>; extras: File[] };
+
+const DRAFT_SLOTS = [...FILE_SLOTS, "payment"] as const;
+
+/**
+ * Loads a draft saved in this tab (a phone may have closed and reloaded the page, e.g. after
+ * opening the camera) and shows the form with it filled in. The form remounts once with the
+ * draft, because most fields take their starting value only on first render.
+ */
+export function ApplicationForm(props: FormProps) {
+  const [restored, setRestored] = useState<Restored | null>(null);
+
+  // Notice when the phone killed this page last time (no "pagehide" was seen), and report it
+  // with the last field or photo box touched — the likely trigger.
+  useEffect(() => {
+    const KEY = "coopsoc:apply-open";
+    try {
+      const prev = sessionStorage.getItem(KEY);
+      if (prev) {
+        const p = JSON.parse(prev) as { at: number; last?: string };
+        reportClientError("page-killed", "Application form page was closed without a normal unload", {
+          last: p.last ?? "",
+          secondsAgo: Math.round((Date.now() - p.at) / 1000),
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+    const mark = (last?: string) => {
+      try {
+        sessionStorage.setItem(KEY, JSON.stringify({ at: Date.now(), last }));
+      } catch {
+        /* ignore */
+      }
+    };
+    mark();
+    const onTouch = (e: Event) => {
+      const el = e.target as HTMLElement | null;
+      const field = el?.closest("input, select, textarea, label") as HTMLInputElement | HTMLLabelElement | null;
+      if (!field) return;
+      const id = field instanceof HTMLLabelElement ? `label:${field.htmlFor}` : field.type === "file" ? `file:${field.id}` : field.name || field.id;
+      if (id) mark(id);
+    };
+    const onHide = () => {
+      try {
+        sessionStorage.removeItem(KEY);
+      } catch {
+        /* ignore */
+      }
+    };
+    document.addEventListener("focusin", onTouch);
+    document.addEventListener("click", onTouch, true);
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      document.removeEventListener("focusin", onTouch);
+      document.removeEventListener("click", onTouch, true);
+      window.removeEventListener("pagehide", onHide);
+      onHide();
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    loadDraft(props.draftKey, DRAFT_SLOTS).then((d) => {
+      if (!alive || (!d.text && !Object.keys(d.files).length && !d.extras.length)) return;
+      setRestored({ values: d.text?.values ?? {}, sameAddress: !!d.text?.sameAddress, files: d.files, extras: d.extras });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [props.draftKey]);
+
+  if (!restored) return <ApplicationFormInner key="initial" {...props} />;
+  // Saved draft wins over the stored application: it holds the newer, unsent edits.
+  const values = { ...props.defaults.values };
+  for (const [key, val] of Object.entries(restored.values)) if (val) values[key] = val;
+  return (
+    <ApplicationFormInner
+      key="restored"
+      {...props}
+      defaults={{ ...props.defaults, values }}
+      restored={restored}
+      onDiscard={() => {
+        clearDraft(props.draftKey, DRAFT_SLOTS);
+        window.location.reload();
+      }}
+    />
+  );
+}
+
+function ApplicationFormInner({
+  defaults,
+  payment,
+  paymentNote,
+  draftKey,
+  restored,
+  onDiscard,
+}: FormProps & { restored?: Restored; onDiscard?: () => void }) {
   const { t, lang } = useT();
   const [state, action, pending] = useActionState(submitApplication, undefined);
   const [clientErrors, setClientErrors] = useState<Record<string, string>>({});
-  const [files, setFiles] = useState<Partial<Record<FileSlot | "payment", File>>>({});
+  const [files, setFiles] = useState<Partial<Record<FileSlot | "payment", File>>>(restored?.files ?? {});
   const [keepExtra, setKeepExtra] = useState<number[]>(defaults.files.extra.map((_, i) => i));
-  const [addedExtra, setAddedExtra] = useState<File[]>([]);
+  const [addedExtra, setAddedExtra] = useState<File[]>(restored?.extras ?? []);
   const [address, setAddress] = useState(defaults.values.address ?? "");
   const [nomineeAddress, setNomineeAddress] = useState(defaults.values.nomineeAddress ?? "");
-  const [sameAddress, setSameAddress] = useState(false);
+  const [sameAddress, setSameAddress] = useState(restored?.sameAddress ?? false);
+  const [showRestored, setShowRestored] = useState(!!restored);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [bankName, setBankName] = useState(defaults.values.bankName ?? "");
   const [bankBranch, setBankBranch] = useState(defaults.values.bankBranch ?? "");
   const [ifscInfo, setIfscInfo] = useState<IfscInfo | null>(null);
@@ -224,7 +325,30 @@ export function ApplicationForm({
   const setFile = (slot: FileSlot | "payment") => (f: File) => {
     setFiles((p) => ({ ...p, [slot]: f }));
     clear(slot);
+    void saveDraftPhoto(draftKey, slot, f);
   };
+
+  // Autosave the typed fields (debounced) so a phone reload doesn't wipe the form.
+  function scheduleSave() {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      const form = formRef.current;
+      if (!form) return;
+      const fd = new FormData(form);
+      const values = formText(fd);
+      values.paymentRef = String(fd.get("paymentRef") ?? "");
+      saveDraftText(draftKey, values, sameAddressRef.current);
+    }, 400);
+  }
+  // The save runs after a short delay, so it reads the tick from a ref that always has the latest value.
+  // (Ticking the box bubbles to the form's onChange, which schedules the save; an untouched form saves nothing.)
+  const sameAddressRef = useRef(sameAddress);
+  useEffect(() => {
+    sameAddressRef.current = sameAddress;
+  }, [sameAddress]);
+  useEffect(() => {
+    void saveDraftExtras(draftKey, addedExtra);
+  }, [draftKey, addedExtra]);
 
   const err = (k: string) => (rawErrors[k] ? t(rawErrors[k], { max: MAX_EXTRA }) : undefined);
   const inv = (k: string) => (rawErrors[k] ? true : undefined);
@@ -238,8 +362,25 @@ export function ApplicationForm({
       onSubmit={onSubmit}
       noValidate
       className="space-y-5"
-      onChange={(e) => clear((e.target as unknown as HTMLInputElement).name)}
+      onChange={(e) => {
+        clear((e.target as unknown as HTMLInputElement).name);
+        scheduleSave();
+      }}
     >
+      {showRestored && (
+        <div className="alert alert-ok flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between" role="status">
+          <span>{t("draft.restored")}</span>
+          <span className="flex shrink-0 gap-2">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowRestored(false)}>
+              {t("draft.ok")}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm text-danger" onClick={onDiscard}>
+              {t("draft.discard")}
+            </button>
+          </span>
+        </div>
+      )}
+
       {(state?.error || hasErrors || uploadTooBig) && (
         <p id="form-alert" className="alert alert-error" role="alert">
           {uploadTooBig && !hasErrors ? t("v.uploadTooBig") : t(state?.error ?? "form.fixSummary")}
@@ -475,7 +616,7 @@ export function ApplicationForm({
         <p className="font-display text-lg font-semibold">{t("decl.sir")}</p>
         <p className="mt-1 leading-relaxed text-ink/90">{t("decl.text")}</p>
         <label className="mt-4 flex cursor-pointer items-start gap-3 rounded-xl bg-paper p-3 ring-1 ring-sand">
-          <input type="checkbox" name="declaration" defaultChecked={defaults.isEdit} className="mt-0.5 h-6 w-6 shrink-0 accent-[var(--color-brand)]" />
+          <input type="checkbox" name="declaration" defaultChecked={defaults.isEdit || defaults.values.declaration === "on"} className="mt-0.5 h-6 w-6 shrink-0 accent-[var(--color-brand)]" />
           <span className="text-sm">{t("decl.agree")}</span>
         </label>
         {err("declaration") && <p className="field-error">{err("declaration")}</p>}
